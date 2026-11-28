@@ -5,6 +5,8 @@ import { LandingPage } from '../pages/LandingPage'
 import { BlogDetailsPage } from '../pages/BlogDetailsPage'
 import { AdminBlogsPage } from '../pages/admin/AdminBlogsPage'
 import { CreateBlogPage } from '../pages/admin/CreateBlogPage'
+import { EditBlogPage } from '../pages/admin/EditBlogPage'
+import { BlogPreviewPage } from '../pages/admin/BlogPreviewPage'
 import { AdminTransactionsPage } from '../pages/admin/AdminTransactionsPage'
 import { AdminUsersPage } from '../pages/admin/AdminUsersPage'
 import { useLocation, useNavigate } from './RouterContext'
@@ -50,6 +52,19 @@ export const ROUTES: readonly RouteConfig[] = [
     title: 'Create New Blog | Admin Dashboard — The Tech Report',
     layout: 'admin',
     component: CreateBlogPage,
+  },
+  {
+    path: PATHS.ADMIN_BLOG_EDIT,
+    title: 'Edit Blog | Admin Dashboard — The Tech Report',
+    layout: 'admin',
+    component: EditBlogPage,
+  },
+  {
+    // Shown in the public layout so the admin sees the post the way readers will.
+    path: PATHS.ADMIN_BLOG_PREVIEW,
+    title: 'Preview Blog | Admin Dashboard — The Tech Report',
+    layout: 'public',
+    component: BlogPreviewPage,
   },
   {
     path: PATHS.ADMIN_TRANSACTIONS,

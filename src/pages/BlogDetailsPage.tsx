@@ -1,20 +1,31 @@
+import { useCallback, useState } from 'react'
 import { useQuery } from 'convex/react'
-import { ArrowLeft, Clock } from 'lucide-react'
+import { ArrowLeft } from 'lucide-react'
 import { Button } from '@/components/ui/button'
 import { ArticleBody } from '@/components/ArticleBody'
+import { BlogArticle } from '@/components/BlogArticle'
 import { Paywall } from '@/components/Paywall'
 import { Skeleton } from '@/components/ui/skeleton'
 import { api } from '../../convex/_generated/api'
 import { useNavigate, useSearchParams } from '../navigation/RouterContext'
 import { PATHS } from '../navigation/paths'
 
-// Turns a timestamp into 'Oct 28, 2026'.
-function formatDate(timestamp: number) {
-  return new Date(timestamp).toLocaleDateString('en-US', {
-    month: 'short',
-    day: 'numeric',
-    year: 'numeric',
-  })
+// localStorage can be blocked (private windows, strict settings), so never let it crash
+// the page; the reader can always restore access with their email instead.
+function readAccessKey(slug: string): string | undefined {
+  try {
+    return window.localStorage.getItem(`blog-access:${slug}`) ?? undefined
+  } catch {
+    return undefined
+  }
+}
+
+function saveAccessKey(slug: string, key: string) {
+  try {
+    window.localStorage.setItem(`blog-access:${slug}`, key)
+  } catch {
+    // Not saved: the post stays unlocked until the page is closed.
+  }
 }
 
 export function BlogDetailsPage() {
@@ -26,11 +37,28 @@ export function BlogDetailsPage() {
   //   .get() gives null if there is no ?id= in the address.
   const id = searchParams.get('id')
 
+  // A reader who paid for this post gets an access key (their payment's id). We keep it in
+  // this browser so the post stays unlocked when they come back.
+  const [unlockedKeys, setUnlockedKeys] = useState<Record<string, string>>({})
+  const accessKey = id ? (unlockedKeys[id] ?? readAccessKey(id)) : undefined
+
+  // useCallback keeps the same function between renders, so the paywall's
+  // "has the payment gone through yet?" polling doesn't restart on every render.
+  const handleUnlock = useCallback(
+    (key: string) => {
+      if (!id) return
+      saveAccessKey(id, key)
+      setUnlockedKeys((prev) => ({ ...prev, [id]: key }))
+    },
+    [id],
+  )
+
   // STEP 3: ask Convex for the post with that slug.
   //   undefined -> still loading
   //   null      -> no post with that slug
   // "skip" means: don't run the query at all when there is no ?id= in the address.
-  const post = useQuery(api.blogs.getBySlug, id ? { slug: id } : 'skip')
+  // With a valid accessKey, a paid post comes back unlocked.
+  const post = useQuery(api.blogs.getBySlug, id ? { slug: id, accessKey } : 'skip')
 
   const backButton = (
     <Button
@@ -76,56 +104,8 @@ export function BlogDetailsPage() {
   }
 
   // STEP 4: the post was found, so show it.
-  const isFree = post.subscriptionMode === 'free'
-
   return (
-    <article className="mx-auto w-full max-w-3xl py-12">
-      {backButton}
-
-      <header className="mt-10">
-        <div className="flex flex-wrap items-center gap-2 text-xs text-muted-foreground">
-          <span className="rounded-full bg-secondary px-2.5 py-0.5">{post.category}</span>
-          <span
-            className={
-              isFree
-                ? 'rounded-full bg-emerald-50 px-2.5 py-0.5 font-medium text-emerald-700'
-                : 'rounded-full bg-amber-50 px-2.5 py-0.5 font-medium text-amber-700'
-            }
-          >
-            {isFree
-              ? 'Free'
-              : `Paid · ${post.price.currency} ${post.price.amount.toLocaleString('en-US')}`}
-          </span>
-          <span className="ml-1 inline-flex items-center gap-1.5">
-            <Clock aria-hidden="true" className="size-3.5" />
-            <time dateTime={new Date(post.updatedAt).toISOString()}>{formatDate(post.updatedAt)}</time>
-            <span aria-hidden="true">·</span>
-            {post.readTime}
-          </span>
-        </div>
-
-        <h1 className="mt-5 font-serif text-4xl leading-tight font-normal tracking-tight text-foreground sm:text-5xl">
-          {post.title}
-        </h1>
-
-        <p className="mt-5 text-lg leading-relaxed text-foreground/75">{post.subtitle}</p>
-      </header>
-
-      {post.coverImageUrl && (
-        <figure className="mt-10">
-          <img
-            src={post.coverImageUrl}
-            alt={post.coverImageData.alt}
-            className="aspect-[16/9] w-full rounded-xl border border-border bg-muted object-cover"
-          />
-          {post.coverImageData.caption && (
-            <figcaption className="mt-2 text-center text-xs text-muted-foreground">
-              {post.coverImageData.caption}
-            </figcaption>
-          )}
-        </figure>
-      )}
-
+    <BlogArticle post={post} top={backButton}>
       {post.locked ? (
         // Paid post: the server only sent the preview (previewContentHtml).
         // They fade out, and the paywall sits on top.
@@ -134,7 +114,13 @@ export function BlogDetailsPage() {
             <ArticleBody html={post.contentHtml} />
           </div>
           <div className="relative -mt-16 pb-4">
-            <Paywall price={post.price.amount} currency={post.price.currency} />
+            <Paywall
+              blogId={post._id}
+              price={post.price.amount}
+              currency={post.paymentCurrency ?? post.price.currency}
+              paymentCurrency={post.paymentCurrency}
+              onUnlock={handleUnlock}
+            />
           </div>
         </div>
       ) : (
@@ -143,6 +129,6 @@ export function BlogDetailsPage() {
           <ArticleBody html={post.contentHtml} />
         </div>
       )}
-    </article>
+    </BlogArticle>
   )
 }

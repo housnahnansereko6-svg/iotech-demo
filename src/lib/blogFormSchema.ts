@@ -1,14 +1,8 @@
 import { z } from 'zod'
-import type { Doc } from '../../convex/_generated/dataModel'
 
-// Must match blogCategoryValidator in convex/schema.ts.
-// `satisfies` makes TypeScript complain if a name here isn't a real category.
-export const BLOG_CATEGORIES = [
-  'Cybersecurity',
-  'Privacy',
-  'AI & Automation',
-  'AI Security',
-] as const satisfies readonly Doc<'blogs'>['category'][]
+// Categories live in the Convex `categories` table (see convex/categories.ts), so the
+// form only checks that one was chosen; the server checks that it really exists.
+export const CATEGORY_NAME_MAX = 40 // same as convex/categories.ts
 
 export const BLOG_CURRENCY = 'UGX'
 
@@ -58,7 +52,7 @@ export interface BlogBodyValue {
 // The publish/draft choice isn't a field: the two header buttons decide it.
 export const createBlogFormSchema = z
   .object({
-    category: z.enum(BLOG_CATEGORIES, { error: 'Choose a category.' }),
+    category: z.string().trim().min(1, 'Choose a category.'),
     title: z
       .string()
       .trim()
@@ -69,10 +63,13 @@ export const createBlogFormSchema = z
       .trim()
       .min(5, 'The subtitle must be at least 5 characters.')
       .max(SUBTITLE_MAX, `Keep the subtitle under ${SUBTITLE_MAX} characters.`),
+    // null = no new file chosen. That's fine when editing a post that already has a cover.
     coverImage: z
-      .instanceof(File, { error: 'Choose a cover image.' })
+      .instanceof(File)
       .refine((file) => file.type.startsWith('image/'), 'The cover must be an image (PNG, JPG, WebP…).')
-      .refine((file) => file.size <= MAX_COVER_BYTES, 'The cover image must be 5 MB or smaller.'),
+      .refine((file) => file.size <= MAX_COVER_BYTES, 'The cover image must be 5 MB or smaller.')
+      .nullable(),
+    existingCoverUrl: z.string().nullable(),
     coverAlt: z
       .string()
       .trim()
@@ -109,6 +106,9 @@ export const createBlogFormSchema = z
   })
   // Rules that need two fields at once: a paid post needs a real price.
   .superRefine((values, ctx) => {
+    if (values.coverImage === null && values.existingCoverUrl === null) {
+      ctx.addIssue({ code: 'custom', path: ['coverImage'], message: 'Choose a cover image.' })
+    }
     if (values.subscriptionMode !== 'paid') return
     const amount = Number(values.price)
     if (values.price === '' || !Number.isInteger(amount) || amount < MIN_PAID_PRICE) {
@@ -131,7 +131,8 @@ export interface CreateBlogFormValues {
   subscriptionMode: 'free' | 'paid'
   price: string
   body: BlogBodyValue
-  coverImage: File | null
+  coverImage: File | null // a newly chosen file
+  existingCoverUrl: string | null // the saved cover of the post being edited
   coverAlt: string
   coverCaption: string
 }
@@ -152,6 +153,7 @@ export const EMPTY_CREATE_BLOG_FORM: CreateBlogFormValues = {
   price: '',
   body: { html: '', previewHtml: '', wordCount: 0 },
   coverImage: null,
+  existingCoverUrl: null,
   coverAlt: '',
   coverCaption: '',
 }

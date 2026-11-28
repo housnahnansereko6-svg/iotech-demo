@@ -9,7 +9,7 @@ export function CreateBlogPage() {
   return (
     <CreateBlogForm
       // Published posts open on the site; drafts aren't public, so go back to the list.
-      onCreated={({ slug, status }) =>
+      onSaved={({ slug, status }) =>
         navigate(status === 'published' ? blogDetailsPath(slug) : PATHS.ADMIN_BLOGS)
       }
     />

@@ -1,269 +1,328 @@
 import { useState } from 'react'
-import { useMutation, useQuery } from 'convex/react'
-import { ConvexError } from 'convex/values'
-import { Archive, ExternalLink, EyeOff, Plus, RotateCcw, Send, Trash2 } from 'lucide-react'
+import { useQuery } from 'convex/react'
+import { Eye, Plus, RotateCcw, SquarePen, Star } from 'lucide-react'
+import {
+  FilterSelect,
+  SearchField,
+  StatCard,
+  StatusPill,
+  TablePagination,
+  paginate,
+} from '@/components/AdminTableControls'
 import { Button } from '@/components/ui/button'
 import { Skeleton } from '@/components/ui/skeleton'
-import { cn } from '@/lib/utils'
+import { formatDate } from '@/components/BlogArticle'
 import { api } from '../../../convex/_generated/api'
-import type { Doc, Id } from '../../../convex/_generated/dataModel'
+import type { Doc } from '../../../convex/_generated/dataModel'
 import { useNavigate } from '../../navigation/RouterContext'
-import { PATHS, blogDetailsPath } from '../../navigation/paths'
+import { PATHS, editBlogPath, previewBlogPath } from '../../navigation/paths'
 
 type BlogStatus = Doc<'blogs'>['status']
-type Filter = 'all' | BlogStatus
+type Tier = Doc<'blogs'>['subscriptionMode']
 
-const FILTERS: { id: Filter; label: string }[] = [
-  { id: 'all', label: 'All' },
-  { id: 'published', label: 'Published' },
-  { id: 'draft', label: 'Drafts' },
-  { id: 'archived', label: 'Archived' },
+const STATUS_PILL: Record<BlogStatus, { label: string; pill: string; dot: string }> = {
+  published: { label: 'Published', pill: 'border-emerald-200 bg-emerald-50 text-emerald-700', dot: 'bg-emerald-500' },
+  draft: { label: 'Draft', pill: 'border-orange-200 bg-orange-50 text-orange-700', dot: 'bg-red-500' },
+  archived: { label: 'Archived', pill: 'border-stone-200 bg-stone-100 text-stone-600', dot: 'bg-stone-500' },
+}
+
+// The three summary cards at the top.
+const STAT_CARDS: {
+  status: BlogStatus
+  title: string
+  badge: string
+  caption: string
+  card: string
+  number: string
+}[] = [
+  {
+    status: 'published',
+    title: 'Published',
+    badge: 'Live & Dispatched',
+    caption: 'blogs in circulation',
+    card: 'border-border bg-gradient-to-br from-card via-card to-emerald-50/70',
+    number: 'text-foreground',
+  },
+  {
+    status: 'draft',
+    title: 'Drafts',
+    badge: 'In Editorial Review',
+    caption: 'awaiting lead peer sign-off',
+    card: 'border-amber-300 bg-gradient-to-br from-card via-card to-amber-50/70',
+    number: 'text-red-800',
+  },
+  {
+    status: 'archived',
+    title: 'Archived',
+    badge: 'Deprecating / Retired',
+    caption: 'retracted to permanent cold vault',
+    card: 'border-border bg-gradient-to-br from-card via-card to-stone-100/80',
+    number: 'text-foreground',
+  },
 ]
-
-const STATUS_STYLES: Record<BlogStatus, string> = {
-  published: 'bg-emerald-50 text-emerald-700',
-  draft: 'bg-secondary text-muted-foreground',
-  archived: 'bg-stone-100 text-stone-500',
-}
-
-// Turns a timestamp into 'Oct 28, 2026'.
-function formatDate(timestamp: number) {
-  return new Date(timestamp).toLocaleDateString('en-US', {
-    month: 'short',
-    day: 'numeric',
-    year: 'numeric',
-  })
-}
 
 export function AdminBlogsPage() {
   const navigate = useNavigate()
-  // Every post, drafts included. undefined while loading; updates live.
+  // Every post, drafts included, newest first. undefined while loading; updates live.
   const blogs = useQuery(api.blogs.listForAdmin)
-  const setStatus = useMutation(api.blogs.setStatus)
-  const removeBlog = useMutation(api.blogs.remove)
+  const categories = useQuery(api.categories.list)
 
-  const [filter, setFilter] = useState<Filter>('all')
-  // The row whose buttons are busy, and the row asking "really delete?".
-  const [busyId, setBusyId] = useState<Id<'blogs'> | null>(null)
-  const [confirmDeleteId, setConfirmDeleteId] = useState<Id<'blogs'> | null>(null)
-  const [error, setError] = useState<string | null>(null)
+  const [search, setSearch] = useState('')
+  const [category, setCategory] = useState('all')
+  const [tier, setTier] = useState<'all' | Tier>('all')
+  const [status, setStatus] = useState<'all' | BlogStatus>('all')
+  const [perPage, setPerPage] = useState<number>(5)
+  const [page, setPage] = useState(1)
 
-  const counts: Record<Filter, number> = { all: 0, published: 0, draft: 0, archived: 0 }
-  for (const blog of blogs ?? []) {
-    counts.all++
-    counts[blog.status]++
+  const counts: Record<BlogStatus, number> = { published: 0, draft: 0, archived: 0 }
+  for (const blog of blogs ?? []) counts[blog.status]++
+
+  const query = search.trim().toLowerCase()
+  const filtered = (blogs ?? []).filter(
+    (blog) =>
+      (query === '' || blog.title.toLowerCase().includes(query)) &&
+      (category === 'all' || blog.category === category) &&
+      (tier === 'all' || blog.subscriptionMode === tier) &&
+      (status === 'all' || blog.status === status),
+  )
+
+  const { pageCount, currentPage, start, pageRows } = paginate(filtered, page, perPage)
+
+  const hasFilters = search !== '' || category !== 'all' || tier !== 'all' || status !== 'all'
+
+  function resetFilters() {
+    setSearch('')
+    setCategory('all')
+    setTier('all')
+    setStatus('all')
+    setPage(1)
   }
-  const visibleBlogs = (blogs ?? []).filter((blog) => filter === 'all' || blog.status === filter)
 
-  // Runs a mutation for one row, showing any error above the table.
-  async function runForRow(id: Id<'blogs'>, action: () => Promise<unknown>) {
-    setBusyId(id)
-    setError(null)
-    try {
-      await action()
-    } catch (err) {
-      setError(err instanceof ConvexError ? String(err.data) : 'Something went wrong. Please try again.')
-    } finally {
-      setBusyId(null)
-      setConfirmDeleteId(null)
-    }
-  }
+  // Also list categories only used by existing posts, in case one isn't in the table.
+  const categoryNames = Array.from(
+    new Set([...(categories ?? []).map((c) => c.name), ...(blogs ?? []).map((b) => b.category)]),
+  ).sort((a, b) => a.localeCompare(b))
 
   return (
-    <div className="flex flex-1 flex-col">
-      <div className="flex flex-col gap-4 sm:flex-row sm:items-center sm:justify-between">
-        <h1 className="font-serif text-3xl font-normal tracking-tight text-foreground">
-          Articles &amp; Essays
-        </h1>
+    <div className="mx-auto flex w-full max-w-5xl flex-1 flex-col">
+      {/* Title row */}
+      <div className="flex flex-col gap-4 border-b border-border pb-5 sm:flex-row sm:items-end sm:justify-between">
+        <div>
+          <h1 className="font-serif text-4xl font-normal tracking-tight text-foreground">Blogs</h1>
+          <p className="mt-3 text-xs text-muted-foreground">
+            Manage archived blogs, editorial review drafts, and subscriber access tiers.
+          </p>
+        </div>
         <Button
           type="button"
           onClick={() => navigate(PATHS.ADMIN_BLOG_CREATE)}
-          className="self-start px-4 py-2 text-xs font-medium shadow-2xs sm:self-auto"
+          className="self-start px-4 text-xs font-medium shadow-2xs sm:self-auto"
         >
           <Plus aria-hidden="true" className="size-3.5" />
-          <span>Create New Blog</span>
+          Create New Blog
         </Button>
       </div>
 
-      {/* Status filter with a count for each */}
-      <div
-        role="group"
-        aria-label="Filter posts by status"
-        className="mt-6 flex max-w-full gap-0.5 self-start overflow-x-auto rounded-lg border border-border bg-card p-0.5 shadow-xs"
-      >
-        {FILTERS.map(({ id, label }) => (
-          <button
-            key={id}
-            type="button"
-            aria-pressed={filter === id}
-            onClick={() => setFilter(id)}
-            className={cn(
-              'flex shrink-0 items-center gap-1.5 rounded-md px-2.5 py-1 text-xs whitespace-nowrap transition-colors focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-ring',
-              filter === id
-                ? 'bg-primary font-medium text-primary-foreground shadow-xs'
-                : 'text-muted-foreground hover:bg-secondary hover:text-foreground',
-            )}
-          >
-            {label}
-            <span className="tabular-nums opacity-70">{counts[id]}</span>
-          </button>
-        ))}
+      {/* Summary cards */}
+      <div className="mt-6 grid gap-4 sm:grid-cols-3">
+        {STAT_CARDS.map((card) => {
+          const pill = STATUS_PILL[card.status]
+          return (
+            <StatCard
+              key={card.status}
+              title={card.title}
+              badge={<StatusPill label={card.badge} pill={pill.pill} dot={pill.dot} className="rounded-full text-[0.62rem]" />}
+              value={blogs === undefined ? undefined : counts[card.status]}
+              caption={card.caption}
+              className={card.card}
+              valueClassName={card.number}
+            />
+          )
+        })}
       </div>
 
-      {error && (
-        <p role="alert" className="mt-4 rounded-lg bg-red-50 px-3 py-2 text-xs text-red-700">
-          {error}
-        </p>
-      )}
+      {/* Filters + table */}
+      <div className="mt-6 overflow-hidden rounded-2xl border border-border bg-card shadow-xs">
+        <div className="flex flex-col gap-2 p-4 lg:flex-row lg:items-center">
+          <SearchField
+            value={search}
+            onChange={(v) => {
+              setSearch(v)
+              setPage(1)
+            }}
+            placeholder="Search blogs by title..."
+          />
 
-      {blogs === undefined ? (
-        <div className="mt-6 space-y-2">
-          {[0, 1, 2, 3].map((i) => (
-            <Skeleton key={i} className="h-16 rounded-lg" />
-          ))}
+          <div className="grid grid-cols-2 gap-2 sm:flex sm:items-center">
+            <FilterSelect
+              label="Category"
+              value={category}
+              onChange={(v) => {
+                setCategory(v)
+                setPage(1)
+              }}
+            >
+              <option value="all">All Categories</option>
+              {categoryNames.map((name) => (
+                <option key={name} value={name}>
+                  {name}
+                </option>
+              ))}
+            </FilterSelect>
+
+            <FilterSelect
+              label="Subscription tier"
+              value={tier}
+              onChange={(v) => {
+                setTier(v as 'all' | Tier)
+                setPage(1)
+              }}
+            >
+              <option value="all">All Tiers</option>
+              <option value="free">Free</option>
+              <option value="paid">Paid</option>
+            </FilterSelect>
+
+            <FilterSelect
+              label="Status"
+              value={status}
+              onChange={(v) => {
+                setStatus(v as 'all' | BlogStatus)
+                setPage(1)
+              }}
+            >
+              <option value="all">All Statuses</option>
+              <option value="published">Published</option>
+              <option value="draft">Draft</option>
+              <option value="archived">Archived</option>
+            </FilterSelect>
+
+            <Button
+              type="button"
+              variant="ghost"
+              size="icon-sm"
+              onClick={resetFilters}
+              disabled={!hasFilters}
+              aria-label="Reset filters"
+              title="Reset filters"
+              className="justify-self-start text-muted-foreground"
+            >
+              <RotateCcw className="size-3.5" />
+            </Button>
+          </div>
         </div>
-      ) : visibleBlogs.length === 0 ? (
-        <div className="mt-6 rounded-xl border border-dashed border-border px-6 py-16 text-center">
-          <p className="text-sm text-muted-foreground">
-            {blogs.length === 0 ? 'No posts yet. Create your first one.' : 'No posts with this status.'}
-          </p>
-        </div>
-      ) : (
-        // overflow-x-auto: on narrow screens the table scrolls sideways instead of squashing.
-        <div className="mt-6 overflow-x-auto rounded-xl border border-border bg-card">
-          <table className="w-full min-w-[52rem] text-left text-sm">
-            <thead className="border-b border-border text-xs text-muted-foreground">
+
+        {/* overflow-x-auto: on narrow screens the table scrolls sideways instead of squashing. */}
+        <div className="overflow-x-auto border-t border-border">
+          <table className="w-full min-w-[52rem] text-left">
+            <thead className="border-b border-border text-[0.65rem] tracking-[0.1em] text-foreground/70 uppercase">
               <tr>
-                <th scope="col" className="px-4 py-2.5 font-medium">Post</th>
-                <th scope="col" className="px-4 py-2.5 font-medium">Category</th>
-                <th scope="col" className="px-4 py-2.5 font-medium">Status</th>
-                <th scope="col" className="px-4 py-2.5 font-medium">Access</th>
-                <th scope="col" className="px-4 py-2.5 font-medium">Updated</th>
-                <th scope="col" className="px-4 py-2.5 text-right font-medium">
-                  <span className="sr-only">Actions</span>
-                </th>
+                <th scope="col" className="w-32 px-4 py-3.5 font-medium">Date</th>
+                <th scope="col" className="px-4 py-3.5 font-medium">Title</th>
+                <th scope="col" className="w-32 px-4 py-3.5 font-medium">Category</th>
+                <th scope="col" className="w-32 px-4 py-3.5 font-medium">Subscription</th>
+                <th scope="col" className="w-32 px-4 py-3.5 font-medium">Status</th>
+                <th scope="col" className="w-24 px-4 py-3.5 text-right font-medium">Actions</th>
               </tr>
             </thead>
             <tbody className="divide-y divide-border">
-              {visibleBlogs.map((blog) => {
-                const busy = busyId === blog._id
-                return (
-                  <tr key={blog._id} className="align-middle">
-                    <td className="px-4 py-3">
-                      <div className="flex items-center gap-3">
-                        {blog.coverImageUrl ? (
-                          <img
-                            src={blog.coverImageUrl}
-                            alt=""
-                            className="size-11 shrink-0 rounded-md border border-border bg-muted object-cover"
-                          />
-                        ) : (
-                          <div className="size-11 shrink-0 rounded-md border border-border bg-muted" />
-                        )}
-                        <div className="min-w-0">
-                          <p className="line-clamp-1 font-medium text-foreground">{blog.title}</p>
-                          <p className="line-clamp-1 font-mono text-[0.7rem] text-muted-foreground">
-                            {blog.slug} · {blog.readTime}
-                          </p>
-                        </div>
-                      </div>
+              {blogs === undefined ? (
+                [0, 1, 2, 3, 4].map((i) => (
+                  <tr key={i}>
+                    <td colSpan={6} className="px-4 py-3">
+                      <Skeleton className="h-8 rounded-md" />
                     </td>
-                    <td className="px-4 py-3 text-xs whitespace-nowrap text-muted-foreground">{blog.category}</td>
-                    <td className="px-4 py-3">
-                      <span className={cn('rounded-full px-2.5 py-0.5 text-xs font-medium capitalize', STATUS_STYLES[blog.status])}>
-                        {blog.status}
-                      </span>
-                    </td>
-                    <td className="px-4 py-3 text-xs whitespace-nowrap">
-                      {blog.subscriptionMode === 'free' ? (
-                        <span className="text-emerald-700">Free</span>
-                      ) : (
-                        <span className="text-amber-700">
-                          {blog.price.currency} {blog.price.amount.toLocaleString('en-US')}
+                  </tr>
+                ))
+              ) : pageRows.length === 0 ? (
+                <tr>
+                  <td colSpan={6} className="px-4 py-16 text-center text-sm text-muted-foreground">
+                    {blogs.length === 0 ? 'No blogs yet. Create your first one.' : 'No blogs match these filters.'}
+                  </td>
+                </tr>
+              ) : (
+                pageRows.map((blog) => {
+                  const pill = STATUS_PILL[blog.status]
+                  return (
+                    <tr key={blog._id} className="transition-colors hover:bg-secondary/40">
+                      <td className="px-4 py-4 text-xs whitespace-nowrap text-muted-foreground">
+                        <time dateTime={new Date(blog.updatedAt).toISOString()}>{formatDate(blog.updatedAt)}</time>
+                      </td>
+                      <td className="px-4 py-4">
+                        <p className="line-clamp-2 font-serif text-[0.95rem] text-foreground">{blog.title}</p>
+                      </td>
+                      <td className="px-4 py-4">
+                        <span className="inline-block rounded-md border border-blue-100 bg-blue-50 px-2 py-0.5 text-[0.68rem] font-medium whitespace-nowrap text-blue-700">
+                          {blog.category}
                         </span>
-                      )}
-                    </td>
-                    <td className="px-4 py-3 text-xs whitespace-nowrap text-muted-foreground">
-                      <time dateTime={new Date(blog.updatedAt).toISOString()}>{formatDate(blog.updatedAt)}</time>
-                    </td>
-                    <td className="px-4 py-3">
-                      {confirmDeleteId === blog._id ? (
-                        <div className="flex items-center justify-end gap-1.5">
-                          <span className="text-xs text-muted-foreground">Delete for good?</span>
-                          <Button type="button" variant="outline" size="sm" disabled={busy} onClick={() => setConfirmDeleteId(null)}>
-                            Cancel
+                      </td>
+                      <td className="px-4 py-4">
+                        {blog.subscriptionMode === 'free' ? (
+                          <span className="inline-block rounded-md border border-border bg-secondary px-2 py-0.5 text-[0.68rem] text-muted-foreground">
+                            Free
+                          </span>
+                        ) : (
+                          <span
+                            title={`${blog.price.currency} ${blog.price.amount.toLocaleString('en-US')}`}
+                            className="inline-flex items-center gap-1 rounded-md border border-amber-300 bg-amber-50 px-2 py-0.5 text-[0.68rem] font-medium text-amber-800"
+                          >
+                            <Star aria-hidden="true" className="size-3" />
+                            Paid
+                          </span>
+                        )}
+                      </td>
+                      <td className="px-4 py-4">
+                        <StatusPill label={pill.label} pill={pill.pill} dot={pill.dot} />
+                      </td>
+                      <td className="px-4 py-4">
+                        <div className="flex justify-end gap-1">
+                          <Button
+                            type="button"
+                            variant="ghost"
+                            size="icon-sm"
+                            onClick={() => navigate(editBlogPath(blog._id))}
+                            aria-label={`Edit ${blog.title}`}
+                            title="Edit"
+                            className="text-muted-foreground hover:text-foreground"
+                          >
+                            <SquarePen className="size-4" />
                           </Button>
                           <Button
                             type="button"
-                            variant="destructive"
-                            size="sm"
-                            disabled={busy}
-                            onClick={() => runForRow(blog._id, () => removeBlog({ id: blog._id }))}
+                            variant="ghost"
+                            size="icon-sm"
+                            onClick={() => navigate(previewBlogPath(blog._id))}
+                            aria-label={`Preview ${blog.title}`}
+                            title="Preview"
+                            className="text-muted-foreground hover:text-foreground"
                           >
-                            Delete
+                            <Eye className="size-4" />
                           </Button>
                         </div>
-                      ) : (
-                        <div className="flex items-center justify-end gap-1">
-                          {blog.status === 'published' && (
-                            <RowAction label="View on site" onClick={() => navigate(blogDetailsPath(blog.slug))}>
-                              <ExternalLink />
-                            </RowAction>
-                          )}
-                          {blog.status === 'draft' && (
-                            <RowAction label="Publish" disabled={busy} onClick={() => runForRow(blog._id, () => setStatus({ id: blog._id, status: 'published' }))}>
-                              <Send />
-                            </RowAction>
-                          )}
-                          {blog.status === 'published' && (
-                            <RowAction label="Unpublish (back to draft)" disabled={busy} onClick={() => runForRow(blog._id, () => setStatus({ id: blog._id, status: 'draft' }))}>
-                              <EyeOff />
-                            </RowAction>
-                          )}
-                          {blog.status === 'archived' ? (
-                            <RowAction label="Restore as draft" disabled={busy} onClick={() => runForRow(blog._id, () => setStatus({ id: blog._id, status: 'draft' }))}>
-                              <RotateCcw />
-                            </RowAction>
-                          ) : (
-                            <RowAction label="Archive" disabled={busy} onClick={() => runForRow(blog._id, () => setStatus({ id: blog._id, status: 'archived' }))}>
-                              <Archive />
-                            </RowAction>
-                          )}
-                          <RowAction label="Delete" disabled={busy} onClick={() => setConfirmDeleteId(blog._id)} className="hover:text-destructive">
-                            <Trash2 />
-                          </RowAction>
-                        </div>
-                      )}
-                    </td>
-                  </tr>
-                )
-              })}
+                      </td>
+                    </tr>
+                  )
+                })
+              )}
             </tbody>
           </table>
         </div>
-      )}
-    </div>
-  )
-}
 
-// A small icon button. The label is read by screen readers and shown on hover.
-function RowAction({
-  label,
-  className,
-  children,
-  ...props
-}: React.ComponentProps<'button'> & { label: string }) {
-  return (
-    <Button
-      type="button"
-      variant="ghost"
-      size="icon-sm"
-      aria-label={label}
-      title={label}
-      className={cn('text-muted-foreground [&_svg]:size-3.5', className)}
-      {...props}
-    >
-      {children}
-    </Button>
+        <TablePagination
+          total={filtered.length}
+          start={start}
+          shown={pageRows.length}
+          page={currentPage}
+          pageCount={pageCount}
+          perPage={perPage}
+          noun="written blogs"
+          onPageChange={setPage}
+          onPerPageChange={(n) => {
+            setPerPage(n)
+            setPage(1)
+          }}
+        />
+      </div>
+    </div>
   )
 }
