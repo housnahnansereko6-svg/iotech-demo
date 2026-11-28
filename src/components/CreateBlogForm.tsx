@@ -1,8 +1,10 @@
 import { useEffect, useMemo, useState, type DragEvent, type ReactNode } from 'react'
-import { useMutation } from 'convex/react'
+import { useMutation, useQuery } from 'convex/react'
 import { ConvexError } from 'convex/values'
+import type { FunctionReturnType } from 'convex/server'
 import {
   BookOpen,
+  Check,
   ChevronDown,
   Clock,
   Eye,
@@ -22,8 +24,8 @@ import { ArticleBody } from '@/components/ArticleBody'
 import { BlogBodyEditor } from '@/components/BlogBodyEditor'
 import { cn } from '@/lib/utils'
 import {
-  BLOG_CATEGORIES,
   BLOG_CURRENCY,
+  CATEGORY_NAME_MAX,
   EMPTY_CREATE_BLOG_FORM,
   EXCERPT_MAX,
   MIN_PAID_PRICE,
@@ -51,7 +53,14 @@ const DETAIL_FIELDS: CreateBlogFormField[] = ['slug', 'excerpt', 'tags']
 
 const WORDS_PER_MINUTE = 200 // same as convex/blogs.ts
 
+// Value of the dropdown's "+ New category…" option. Not a real category name.
+const NEW_CATEGORY = '__new__'
+
 const formatNumber = (n: number) => n.toLocaleString('en-US')
+
+// 1730000000000 -> 'Oct 27, 2024'
+const formatDate = (timestamp: number) =>
+  new Date(timestamp).toLocaleDateString('en-US', { month: 'short', day: 'numeric', year: 'numeric' })
 
 // 'image.png' 1200x800 -> '1200x800'. Falls back to undefined if the browser can't read it.
 async function readImageDimensions(file: File) {
@@ -65,18 +74,60 @@ async function readImageDimensions(file: File) {
   }
 }
 
-interface CreateBlogFormProps {
-  // Called after the post is saved, with its slug and status.
-  onCreated: (post: { slug: string; status: BlogStatus }) => void
+// A saved post as api.blogs.getForAdmin returns it.
+export type EditableBlog = NonNullable<FunctionReturnType<typeof api.blogs.getForAdmin>>
+
+// Fills the form with a saved post. No new cover file yet: the saved one is kept unless replaced.
+function valuesFromBlog(blog: EditableBlog): CreateBlogFormValues {
+  return {
+    title: blog.title,
+    subtitle: blog.subtitle,
+    slug: blog.slug,
+    excerpt: blog.excerpt,
+    category: blog.category,
+    tags: (blog.tags ?? []).join(', '),
+    subscriptionMode: blog.subscriptionMode,
+    price: blog.subscriptionMode === 'paid' ? String(blog.price.amount) : '',
+    body: {
+      html: blog.fullContentHtml,
+      previewHtml: blog.previewContentHtml,
+      wordCount: blog.wordCount,
+    },
+    coverImage: null,
+    existingCoverUrl: blog.coverImageUrl,
+    coverAlt: blog.coverImageData.alt,
+    coverCaption: blog.coverImageData.caption,
+  }
 }
 
-// Admin Portal -> Blogs -> Create Blog. The whole page: header actions, the writing
-// card on the left and the monetization card on the right.
-export function CreateBlogForm({ onCreated }: CreateBlogFormProps) {
+interface CreateBlogFormProps {
+  // The post to edit. Leave out to create a new one.
+  blog?: EditableBlog
+  // Called after the post is saved, with its slug and status.
+  onSaved: (post: { slug: string; status: BlogStatus }) => void
+}
+
+// Admin Portal -> Blogs -> Create Blog / Edit Blog. The whole page: header actions, the
+// writing card on the left and the monetization card on the right.
+export function CreateBlogForm({ blog, onSaved }: CreateBlogFormProps) {
+  const isEditing = blog !== undefined
   const generateCoverUploadUrl = useMutation(api.blogs.generateCoverUploadUrl)
   const createBlog = useMutation(api.blogs.create)
+  const updateBlog = useMutation(api.blogs.update)
+  // undefined while loading, then the list from the `categories` table (updates live).
+  const categories = useQuery(api.categories.list)
+  const createCategory = useMutation(api.categories.create)
 
-  const [values, setValues] = useState<CreateBlogFormValues>(EMPTY_CREATE_BLOG_FORM)
+  // The "+ New category" box under the dropdown.
+  const [addingCategory, setAddingCategory] = useState(false)
+  const [newCategory, setNewCategory] = useState('')
+  const [categoryError, setCategoryError] = useState<string | null>(null)
+  const [savingCategory, setSavingCategory] = useState(false)
+
+  // The lazy initialiser runs once, so live updates to the post don't overwrite typing.
+  const [values, setValues] = useState<CreateBlogFormValues>(() =>
+    blog ? valuesFromBlog(blog) : EMPTY_CREATE_BLOG_FORM,
+  )
   // Re-checked on every change, so an error disappears as soon as it's fixed.
   const errors = useMemo(() => validateCreateBlogForm(values).errors, [values])
   // Fields the admin has left at least once. We only show their errors after that,
@@ -84,7 +135,8 @@ export function CreateBlogForm({ onCreated }: CreateBlogFormProps) {
   const [touched, setTouched] = useState<Partial<Record<CreateBlogFormField, boolean>>>({})
   const [submitAttempted, setSubmitAttempted] = useState(false)
   // Until the admin types their own slug, we keep it in sync with the title.
-  const [slugEdited, setSlugEdited] = useState(false)
+  // A saved post keeps its slug (and so its links) unless the admin changes it.
+  const [slugEdited, setSlugEdited] = useState(isEditing)
   // Which button is saving right now, or null.
   const [saving, setSaving] = useState<BlogStatus | null>(null)
   const [serverError, setServerError] = useState<string | null>(null)
@@ -103,6 +155,8 @@ export function CreateBlogForm({ onCreated }: CreateBlogFormProps) {
     setCoverPreview(url)
     return () => URL.revokeObjectURL(url)
   }, [values.coverImage])
+  // What the cover area shows: the newly chosen file, else the saved cover.
+  const shownCover = coverPreview ?? values.existingCoverUrl
 
   // Functional update: the editor calls this from its own callback, which may hold
   // an old `values`, so always build on the latest state.
@@ -149,20 +203,36 @@ export function CreateBlogForm({ onCreated }: CreateBlogFormProps) {
 
     setSaving(status)
     try {
-      // 1. Upload the cover image straight to Convex file storage.
-      const uploadUrl = await generateCoverUploadUrl()
-      const upload = await fetch(uploadUrl, {
-        method: 'POST',
-        headers: { 'Content-Type': data.coverImage.type },
-        body: data.coverImage,
-      })
-      if (!upload.ok) throw new Error('Cover upload failed')
-      const { storageId } = (await upload.json()) as { storageId: Id<'_storage'> }
+      // 1. If a new cover was chosen, upload it straight to Convex file storage.
+      //    When editing without a new file, the server keeps the saved cover.
+      let cover: Pick<Parameters<typeof createBlog>[0], 'coverImageStorageId' | 'coverImageData'> = {
+        coverImageData: { alt: data.coverAlt, caption: data.coverCaption },
+      }
+      if (data.coverImage) {
+        const uploadUrl = await generateCoverUploadUrl()
+        const upload = await fetch(uploadUrl, {
+          method: 'POST',
+          headers: { 'Content-Type': data.coverImage.type },
+          body: data.coverImage,
+        })
+        if (!upload.ok) throw new Error('Cover upload failed')
+        const { storageId } = (await upload.json()) as { storageId: Id<'_storage'> }
+        cover = {
+          coverImageStorageId: storageId,
+          coverImageData: {
+            alt: data.coverAlt,
+            caption: data.coverCaption,
+            fileName: data.coverImage.name,
+            fileSize: data.coverImage.size,
+            dimensions: await readImageDimensions(data.coverImage),
+          },
+        }
+      }
 
       // 2. Save the post. The server checks everything again.
       const tags = parseTags(data.tags)
       const isPaid = data.subscriptionMode === 'paid'
-      const { slug } = await createBlog({
+      const post = {
         slug: data.slug,
         title: data.title,
         subtitle: data.subtitle,
@@ -175,16 +245,10 @@ export function CreateBlogForm({ onCreated }: CreateBlogFormProps) {
         fullContentHtml: data.body.html,
         previewContentHtml: data.body.previewHtml,
         wordCount: data.body.wordCount,
-        coverImageStorageId: storageId,
-        coverImageData: {
-          alt: data.coverAlt,
-          caption: data.coverCaption,
-          fileName: data.coverImage.name,
-          fileSize: data.coverImage.size,
-          dimensions: await readImageDimensions(data.coverImage),
-        },
-      })
-      onCreated({ slug, status })
+        ...cover,
+      }
+      const { slug } = blog ? await updateBlog({ id: blog._id, ...post }) : await createBlog(post)
+      onSaved({ slug, status })
     } catch (error) {
       // ConvexError = a rule the server rejected (e.g. slug already taken).
       setServerError(
@@ -195,6 +259,31 @@ export function CreateBlogForm({ onCreated }: CreateBlogFormProps) {
     } finally {
       setSaving(null)
     }
+  }
+
+  async function handleAddCategory() {
+    if (newCategory.trim().length < 2 || savingCategory) return
+    setSavingCategory(true)
+    setCategoryError(null)
+    try {
+      // The server returns the stored name, e.g. "privacy" -> the existing "Privacy".
+      const { name } = await createCategory({ name: newCategory })
+      update('category', name)
+      setAddingCategory(false)
+      setNewCategory('')
+    } catch (error) {
+      setCategoryError(
+        error instanceof ConvexError ? String(error.data) : 'Could not add the category. Try again.',
+      )
+    } finally {
+      setSavingCategory(false)
+    }
+  }
+
+  function cancelAddCategory() {
+    setAddingCategory(false)
+    setNewCategory('')
+    setCategoryError(null)
   }
 
   const isPaid = values.subscriptionMode === 'paid'
@@ -215,11 +304,20 @@ export function CreateBlogForm({ onCreated }: CreateBlogFormProps) {
       {/* Header: title + the three actions */}
       <div className="flex flex-wrap items-end justify-between gap-4 border-b border-border pb-6">
         <div>
-          <h1 className="font-serif text-4xl font-normal tracking-tight text-foreground">Create Blog</h1>
-          <span className="mt-2 inline-flex items-center gap-1.5 rounded-full border border-amber-300 bg-amber-50 px-2.5 py-0.5 text-[0.65rem] font-semibold tracking-wider text-amber-700 uppercase">
-            <span aria-hidden="true" className="size-1.5 rounded-full bg-amber-500" />
-            Draft mode
-          </span>
+          <h1 className="font-serif text-4xl font-normal tracking-tight text-foreground">
+            {isEditing ? 'Edit Blog' : 'Create Blog'}
+          </h1>
+          {blog?.status === 'published' ? (
+            <span className="mt-2 inline-flex items-center gap-1.5 rounded-full border border-emerald-300 bg-emerald-50 px-2.5 py-0.5 text-[0.65rem] font-semibold tracking-wider text-emerald-700 uppercase">
+              <span aria-hidden="true" className="size-1.5 rounded-full bg-emerald-500" />
+              Live on the site
+            </span>
+          ) : (
+            <span className="mt-2 inline-flex items-center gap-1.5 rounded-full border border-amber-300 bg-amber-50 px-2.5 py-0.5 text-[0.65rem] font-semibold tracking-wider text-amber-700 uppercase">
+              <span aria-hidden="true" className="size-1.5 rounded-full bg-amber-500" />
+              {blog?.status === 'archived' ? 'Archived' : 'Draft mode'}
+            </span>
+          )}
         </div>
         <div className="flex flex-wrap gap-2">
           <Button
@@ -234,7 +332,11 @@ export function CreateBlogForm({ onCreated }: CreateBlogFormProps) {
             ) : (
               <Save aria-hidden="true" className="size-3.5" />
             )}
-            {saving === 'draft' ? 'Saving…' : 'Save as Draft'}
+            {saving === 'draft'
+              ? 'Saving…'
+              : blog?.status === 'published'
+                ? 'Unpublish & Save as Draft'
+                : 'Save as Draft'}
           </Button>
           <Button
             type="button"
@@ -255,7 +357,11 @@ export function CreateBlogForm({ onCreated }: CreateBlogFormProps) {
             ) : (
               <Radio aria-hidden="true" className="size-3.5" />
             )}
-            {saving === 'published' ? 'Publishing…' : 'Publish Article'}
+            {saving === 'published'
+              ? 'Publishing…'
+              : blog?.status === 'published'
+                ? 'Update Article'
+                : 'Publish Article'}
           </Button>
         </div>
       </div>
@@ -273,11 +379,11 @@ export function CreateBlogForm({ onCreated }: CreateBlogFormProps) {
           <div className="flex flex-wrap items-center justify-between gap-3 border-b border-border pb-5">
             <div className="flex items-center gap-3">
               <span className="rounded-md border border-border bg-card px-2 py-1 text-[0.65rem] font-semibold tracking-wider text-foreground/80 uppercase">
-                Draft
+                {blog ? blog.status : 'Draft'}
               </span>
               <span className="flex items-center gap-1 text-xs text-muted-foreground">
                 <Clock aria-hidden="true" className="size-3.5" />
-                Unsaved working copy
+                {blog ? `Last saved ${formatDate(blog.updatedAt)}` : 'Unsaved working copy'}
               </span>
             </div>
             <div className="flex items-center gap-2">
@@ -291,20 +397,28 @@ export function CreateBlogForm({ onCreated }: CreateBlogFormProps) {
                 <select
                   id="blog-category"
                   value={values.category}
-                  onChange={(e) => update('category', e.target.value)}
+                  onChange={(e) => {
+                    if (e.target.value === NEW_CATEGORY) {
+                      setAddingCategory(true)
+                      setCategoryError(null)
+                    } else {
+                      update('category', e.target.value)
+                    }
+                  }}
                   onBlur={() => markTouched('category')}
                   aria-invalid={Boolean(errorFor('category'))}
                   aria-describedby={errorFor('category') ? 'blog-category-message' : undefined}
                   className={cn(fieldClass, 'h-8 w-auto appearance-none py-0 pr-8 text-xs md:text-xs')}
                 >
                   <option value="" disabled>
-                    Choose…
+                    {categories === undefined ? 'Loading…' : 'Choose…'}
                   </option>
-                  {BLOG_CATEGORIES.map((category) => (
-                    <option key={category} value={category}>
-                      {category}
+                  {categories?.map((category) => (
+                    <option key={category._id} value={category.name}>
+                      {category.name}
                     </option>
                   ))}
+                  {categories !== undefined && <option value={NEW_CATEGORY}>+ New category…</option>}
                 </select>
                 <ChevronDown
                   aria-hidden="true"
@@ -312,6 +426,55 @@ export function CreateBlogForm({ onCreated }: CreateBlogFormProps) {
                 />
               </div>
             </div>
+            {/* A div, not a form: this already sits inside the page's <form>. */}
+            {addingCategory && (
+              <div className="flex w-full flex-wrap items-center justify-end gap-2">
+                <label htmlFor="blog-new-category" className="sr-only">
+                  New category name
+                </label>
+                <input
+                  id="blog-new-category"
+                  autoFocus
+                  value={newCategory}
+                  onChange={(e) => setNewCategory(e.target.value)}
+                  onKeyDown={(e) => {
+                    // Enter would otherwise submit the whole blog form.
+                    if (e.key === 'Enter') {
+                      e.preventDefault()
+                      void handleAddCategory()
+                    } else if (e.key === 'Escape') {
+                      cancelAddCategory()
+                    }
+                  }}
+                  maxLength={CATEGORY_NAME_MAX}
+                  placeholder="e.g. Cloud Security"
+                  aria-invalid={Boolean(categoryError)}
+                  aria-describedby={categoryError ? 'blog-new-category-message' : undefined}
+                  className={cn(fieldClass, 'h-8 w-48 py-0 text-xs md:text-xs')}
+                />
+                <Button
+                  type="button"
+                  size="sm"
+                  onClick={() => void handleAddCategory()}
+                  disabled={savingCategory || newCategory.trim().length < 2}
+                >
+                  {savingCategory ? (
+                    <Loader2 aria-hidden="true" className="size-3.5 animate-spin" />
+                  ) : (
+                    <Check aria-hidden="true" className="size-3.5" />
+                  )}
+                  Add
+                </Button>
+                <Button type="button" size="sm" variant="ghost" onClick={cancelAddCategory}>
+                  Cancel
+                </Button>
+                {categoryError && (
+                  <p id="blog-new-category-message" className="w-full text-right text-[0.7rem] text-destructive">
+                    {categoryError}
+                  </p>
+                )}
+              </div>
+            )}
             {errorFor('category') && (
               <p id="blog-category-message" className="w-full text-right text-[0.7rem] text-destructive">
                 {errorFor('category')}
@@ -371,10 +534,10 @@ export function CreateBlogForm({ onCreated }: CreateBlogFormProps) {
               error={errorFor('coverImage')}
             >
               {(props) =>
-                coverPreview && values.coverImage ? (
+                shownCover ? (
                   <div className="space-y-4">
                     <div className="relative overflow-hidden rounded-xl border border-border">
-                      <img src={coverPreview} alt="" className="aspect-video w-full object-cover" />
+                      <img src={shownCover} alt="" className="aspect-video w-full object-cover" />
                       <div className="absolute top-3 right-3 flex gap-2">
                         <label className="inline-flex h-7 cursor-pointer items-center rounded-md bg-background/90 px-2.5 text-xs font-medium shadow-sm backdrop-blur hover:bg-background has-focus-visible:ring-3 has-focus-visible:ring-blue-600/30">
                           Replace
@@ -391,14 +554,19 @@ export function CreateBlogForm({ onCreated }: CreateBlogFormProps) {
                           variant="secondary"
                           size="icon-sm"
                           aria-label="Remove cover image"
-                          onClick={() => update('coverImage', null)}
+                          onClick={() => {
+                            update('coverImage', null)
+                            update('existingCoverUrl', null)
+                          }}
                           className="size-7 bg-background/90 shadow-sm backdrop-blur"
                         >
                           <X className="size-3.5" />
                         </Button>
                       </div>
                       <p className="absolute bottom-3 left-3 max-w-[80%] truncate rounded-md bg-background/90 px-2 py-1 text-[0.7rem] text-muted-foreground backdrop-blur">
-                        {values.coverImage.name} · {(values.coverImage.size / 1024 / 1024).toFixed(1)} MB
+                        {values.coverImage
+                          ? `${values.coverImage.name} · ${(values.coverImage.size / 1024 / 1024).toFixed(1)} MB`
+                          : 'Current cover'}
                       </p>
                     </div>
                     <div className="grid gap-4 sm:grid-cols-2">
@@ -499,6 +667,7 @@ export function CreateBlogForm({ onCreated }: CreateBlogFormProps) {
               {(props) => (
                 <BlogBodyEditor
                   id={props.id}
+                  initialHtml={blog?.fullContentHtml}
                   invalid={props['aria-invalid']}
                   describedBy={props['aria-describedby']}
                   onChange={(body) => update('body', body)}
@@ -703,7 +872,7 @@ export function CreateBlogForm({ onCreated }: CreateBlogFormProps) {
         </aside>
       </div>
 
-      <PreviewSheet open={previewOpen} onOpenChange={setPreviewOpen} values={values} coverUrl={coverPreview} />
+      <PreviewSheet open={previewOpen} onOpenChange={setPreviewOpen} values={values} coverUrl={shownCover} />
     </form>
   )
 }

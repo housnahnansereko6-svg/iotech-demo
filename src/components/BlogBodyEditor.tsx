@@ -44,6 +44,7 @@ function readBody(editor: Editor): BlogBodyValue {
 
 interface BlogBodyEditorProps {
   id?: string
+  initialHtml?: string // the saved article, when editing
   onChange: (body: BlogBodyValue) => void
   onBlur?: () => void
   invalid?: boolean
@@ -52,8 +53,16 @@ interface BlogBodyEditorProps {
 
 // The blog body input: the editorcn rich text editor (src/components/editor),
 // set up with the formatting a blog post needs.
-export function BlogBodyEditor({ id, onChange, onBlur, invalid, describedBy }: BlogBodyEditorProps) {
+export function BlogBodyEditor({
+  id,
+  initialHtml,
+  onChange,
+  onBlur,
+  invalid,
+  describedBy,
+}: BlogBodyEditorProps) {
   const editor = useEditor({
+    content: initialHtml ?? '',
     extensions: [
       // StarterKit = paragraphs, headings, bold, italic, lists, quotes, undo… .
       // Its own link is off because editorcn ships a Link with a Mod-K shortcut.
